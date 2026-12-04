@@ -15,8 +15,9 @@ jobs:
       version-changed: ${{ steps.check-version.outputs.changed }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - name: Get current version
@@ -46,7 +47,9 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Get module info
         id: module-info
@@ -81,7 +84,7 @@ jobs:
           unzip -l module.zip
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ steps.module-info.outputs.version }}
           name: ${{ steps.module-info.outputs.title }} v${{ steps.module-info.outputs.version }}
@@ -107,3 +110,38 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish this version on foundryvtt.com via the Package Release API.
+      # Needs the repo secret FOUNDRY_PACKAGE_TOKEN (package edit page on
+      # foundryvtt.com); skipped with a warning while it is not set.
+      - name: Publish to Foundry VTT
+        env:
+          FOUNDRY_PACKAGE_TOKEN: ${{ secrets.FOUNDRY_PACKAGE_TOKEN }}
+          VERSION: ${{ steps.module-info.outputs.version }}
+          MANIFEST_FILE: module.json
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ -z "$FOUNDRY_PACKAGE_TOKEN" ]; then
+            echo "::warning::FOUNDRY_PACKAGE_TOKEN secret is not set - skipped publishing to foundryvtt.com"
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg id "$(jq -r .id "$MANIFEST_FILE")" \
+            --arg version "$VERSION" \
+            --arg manifest "$REPO_URL/releases/download/v$VERSION/$MANIFEST_FILE" \
+            --arg notes "$REPO_URL/releases/tag/v$VERSION" \
+            --argjson compat "$(jq -c '.compatibility // {} | with_entries(select(.key | IN("minimum", "verified", "maximum")) | .value |= tostring)' "$MANIFEST_FILE")" \
+            '{id: $id, "dry-run": false, release: {version: $version, manifest: $manifest, notes: $notes, compatibility: $compat}}')
+          echo "$PAYLOAD"
+
+          RESPONSE=$(curl -sS -X POST "https://foundryvtt.com/_api/packages/release_version/" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: $FOUNDRY_PACKAGE_TOKEN" \
+            -d "$PAYLOAD")
+          echo "$RESPONSE"
+
+          if [ "$(echo "$RESPONSE" | jq -r '.status // empty')" != "success" ]; then
+            echo "::error::Foundry package release failed"
+            exit 1
+          fi
